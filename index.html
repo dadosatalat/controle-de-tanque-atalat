@@ -1190,6 +1190,27 @@ function fetchWithTimeout(url, options, ms){
   });
 }
 
+// supabase-js nao lanca excecao: devolve {error}. Isto transforma o erro em excecao
+// para que a fila nao descarte um item que falhou.
+function sbCheck(res){
+  if(res && res.error) throw res.error;
+  return res;
+}
+
+// PostgREST devolve no maximo 1000 linhas por requisicao: busca pagina por pagina.
+async function sbSelectAll(makeQuery, pageSize){
+  pageSize = pageSize || 1000;
+  var all = [];
+  for(var from = 0; from < 100000; from += pageSize){
+    var res = await makeQuery().range(from, from + pageSize - 1);
+    if(res && res.error) return { data: null, error: res.error };
+    var rows = (res && res.data) || [];
+    all = all.concat(rows);
+    if(rows.length < pageSize) break;
+  }
+  return { data: all };
+}
+
 function sanitizeTank(t){
   if(!t) return null;
   var copy = Object.assign({}, t);
@@ -1285,6 +1306,10 @@ async function pushToCloudMaster(){
           status: String(t.status || "estoque").trim(),
           produtor_nome: t.produtor ? (t.produtor.nome || null) : null,
           produtor_propriedade: t.produtor ? (t.produtor.propriedade || null) : null,
+          produtor_matricula: t.produtor ? (t.produtor.matricula || null) : null,
+          marca: t.marca || null,
+          ano_fabricacao: t.ano_fabricacao || null,
+          contrato_assinado: t.contrato_assinado === true,
           unidade_id: (t.unidade_id && t.unidade_id.length === 36) ? t.unidade_id : "9adeb73d-b1f4-4d0c-87e5-a6138758900b",
           municipio: (t.local && t.local.municipio !== undefined) ? t.local.municipio : null,
           latitude: (t.local && t.local.latitude) ? t.local.latitude : null,
@@ -1292,9 +1317,11 @@ async function pushToCloudMaster(){
           foto: t.foto || null
         };
         try{
-          await sb.from("tanques").update(sbRow).eq("id", sbRow.id);
-          t.pendente = false;
-          t.dirty = false;
+          var upRes = await sb.from("tanques").update(sbRow).eq("id", sbRow.id);
+          if(!upRes || !upRes.error){
+            t.pendente = false;
+            t.dirty = false;
+          }
         }catch(e){}
       }));
     }
@@ -1305,8 +1332,8 @@ async function pullFromCloudMaster(){
   try{
     var resList = await Promise.race([
       Promise.all([
-        Promise.resolve(sb.from("tanques").select("id, serie, patrimonio, capacidade, status, marca, ano_fabricacao, produtor_nome, produtor_propriedade, produtor_matricula, unidade_id, municipio, latitude, longitude, contrato_assinado, created_at, updated_at").range(0, 4999)).catch(function(){ return { data: [] }; }),
-        Promise.resolve(sb.from("historico").select("id, tanque_id, data, tipo, produtor, litros, desc_texto, created_at").order("created_at", { ascending: false }).range(0, 9999)).catch(function(){ return { data: [] }; })
+        sbSelectAll(function(){ return sb.from("tanques").select("id, serie, patrimonio, capacidade, status, marca, ano_fabricacao, produtor_nome, produtor_propriedade, produtor_matricula, unidade_id, municipio, latitude, longitude, contrato_assinado, created_at, updated_at").order("id", { ascending: true }); }).catch(function(){ return { data: [] }; }),
+        sbSelectAll(function(){ return sb.from("historico").select("id, tanque_id, data, tipo, produtor, litros, desc_texto, created_at").order("created_at", { ascending: false }).order("id", { ascending: true }); }).catch(function(){ return { data: [] }; })
       ]),
       new Promise(function(_, reject){ setTimeout(function(){ reject(new Error("Timeout pull cloud")); }, 10000); })
     ]).catch(function(e){
@@ -1363,7 +1390,7 @@ async function pullFromCloudMaster(){
           });
         }
 
-        var isLocalPending = existingLocal && (existingLocal.pendente === true || isLocalId(existingLocal.id));
+        var isLocalPending = existingLocal && (existingLocal.pendente === true || existingLocal.dirty === true || isLocalId(existingLocal.id));
 
         return {
           id: row.id,
@@ -1386,7 +1413,9 @@ async function pullFromCloudMaster(){
             latitude: (isLocalPending && existingLocal.local && existingLocal.local.latitude) ? existingLocal.local.latitude : (row.latitude || (existingLocal && existingLocal.local ? existingLocal.local.latitude : "")),
             longitude: (isLocalPending && existingLocal.local && existingLocal.local.longitude) ? existingLocal.local.longitude : (row.longitude || (existingLocal && existingLocal.local ? existingLocal.local.longitude : ""))
           },
-          pendente: isLocalPending,
+          pendente: existingLocal ? existingLocal.pendente === true : false,
+          dirty: existingLocal ? existingLocal.dirty === true : false,
+          _fotosCarregadas: existingLocal ? existingLocal._fotosCarregadas === true : false,
           historico: mergedHist
         };
       });
@@ -1401,7 +1430,18 @@ async function pullFromCloudMaster(){
         }
       });
 
-      var combinedTanks = dedupeTanks(freshTanks.concat(state.tanks || []));
+      // A versao da nuvem (freshTanks ja preserva o que esta pendente/alterado no aparelho)
+      // tem prioridade. Antes, a copia local vinha depois no dedupe e sobrescrevia a nuvem,
+      // entao edicoes feitas em outro telefone nunca apareciam. Do local so entram
+      // os tanques que ainda nao existem na nuvem.
+      var freshKeys = new Set();
+      freshTanks.forEach(function(ft){
+        freshKeys.add(String(ft.id || "").toUpperCase().trim());
+      });
+      var localOnly = (state.tanks || []).filter(function(lt){
+        return lt && !freshKeys.has(String(lt.id || "").toUpperCase().trim());
+      });
+      var combinedTanks = dedupeTanks(freshTanks.concat(localOnly));
 
       var finalTanks = combinedTanks.filter(function(t){
         if(!t) return false;
@@ -2222,7 +2262,9 @@ async function processarFila(){
   }
 
   sincronizando = false;
-  if(!stoppedOnError || processedCount > 0 || skippedCount > 0){
+  // So limpa as marcas de pendente quando a fila esvaziou; se ainda ha itens
+  // aguardando, os registros continuam aparecendo como pendentes.
+  if(q.length === 0){
     state.tanks.forEach(function(t){ t.pendente = false; t.historico && t.historico.forEach(function(h){ h.pendente = false; }); });
   }
   saveCache();
@@ -2622,17 +2664,16 @@ async function aplicarItemRemoto(item){
     var targetUuid = p.tanqueId ? tankToUUID(p.tanqueId) : "";
     var targetSerie = p.patch ? (p.patch.serie || "") : "";
 
-    try{
-      if(p.tanqueId && p.tanqueId.length === 36 && p.tanqueId.indexOf("-") !== -1) {
-        await sb.from("tanques").update(p.patch).eq("id", p.tanqueId);
-      }
-      if(targetUuid && targetUuid !== p.tanqueId){
-        await sb.from("tanques").update(p.patch).eq("id", targetUuid);
-      }
-      if(targetSerie){
-        await sb.from("tanques").update(p.patch).eq("serie", targetSerie);
-      }
-    }catch(e){}
+    // Erros sobem para processarFila (retenta / salva no backup) em vez de sumir
+    if(p.tanqueId && p.tanqueId.length === 36 && p.tanqueId.indexOf("-") !== -1) {
+      sbCheck(await sb.from("tanques").update(p.patch).eq("id", p.tanqueId));
+    }
+    if(targetUuid && targetUuid !== p.tanqueId){
+      sbCheck(await sb.from("tanques").update(p.patch).eq("id", targetUuid));
+    }
+    if(targetSerie){
+      sbCheck(await sb.from("tanques").update(p.patch).eq("serie", targetSerie));
+    }
     return null;
   }
 
@@ -2675,10 +2716,10 @@ async function aplicarItemRemoto(item){
 
   if(item.kind === "excluir_tanque"){
     if(p.tanqueId){
-      await sb.from("tanques").delete().eq("id", p.tanqueId);
+      sbCheck(await sb.from("tanques").delete().eq("id", p.tanqueId));
     }
     if(p.serie){
-      await sb.from("tanques").delete().eq("serie", p.serie);
+      sbCheck(await sb.from("tanques").delete().eq("serie", p.serie));
     }
     return null;
   }
@@ -2988,7 +3029,7 @@ function initTheme(){
 }
 
 function autoCheckAppUpdate(){
-  var CURRENT_VERSION = "v2.0.48";
+  var CURRENT_VERSION = "v2.0.49";
   if(!isOnline()) return; // NUNCA limpar cache ou desregistrar SW quando estiver offline
   var lastVer = localStorage.getItem("atalat_app_version");
   if(lastVer !== CURRENT_VERSION){
@@ -3496,9 +3537,9 @@ function renderTopbarUser(){
   var syncIcon = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px;"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>';
 
   if(pend > 0){
-    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.48</span><button class="btn btn-primary" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Enviar ('+pend+')</button>';
+    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.49</span><button class="btn btn-primary" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Enviar ('+pend+')</button>';
   } else {
-    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.48</span><button class="btn btn-ghost" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;background:rgba(255,255,255,0.15);color:#fff;border:1px solid rgba(255,255,255,0.3);" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Sincronizar</button>';
+    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.49</span><button class="btn btn-ghost" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;background:rgba(255,255,255,0.15);color:#fff;border:1px solid rgba(255,255,255,0.3);" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Sincronizar</button>';
   }
 }
 
@@ -4513,6 +4554,11 @@ app.salvarEdicaoTanque = async function(){
   t.local.latitude = latitude || t.local.latitude || null;
   t.local.longitude = longitude || t.local.longitude || null;
 
+  // Marca como alterado: so limpa depois que a nuvem confirmar. Se falhar (offline,
+  // sessao expirada), pushToCloudMaster reenvia na proxima sincronizacao e o pull
+  // nao sobrescreve a edicao local com os dados antigos da nuvem.
+  if(!isLocalId(t.id)) t.dirty = true;
+
   saveCache();
   saveSharedTanks(state.tanks);
   notifyOtherTabs();
@@ -4567,11 +4613,14 @@ app.salvarEdicaoTanque = async function(){
         foto: t.foto || null
       };
 
-      await sb.from("tanques").update(sbPayload).eq("id", t.id);
-      await sb.from("tanques").update(sbPayload).eq("serie", serie);
+      sbCheck(await sb.from("tanques").update(sbPayload).eq("id", t.id));
+      sbCheck(await sb.from("tanques").update(sbPayload).eq("serie", serie));
       if(oldSerie && oldSerie !== serie){
-        await sb.from("tanques").update(sbPayload).eq("serie", oldSerie);
+        sbCheck(await sb.from("tanques").update(sbPayload).eq("serie", oldSerie));
       }
+      t.dirty = false;
+      saveCache();
+      saveSharedTanks(state.tanks);
       if(editFotosList.length > 0 && t.historico && t.historico[0]){
         var hEntry = t.historico[0];
         await sb.from("historico").insert({
@@ -5016,7 +5065,7 @@ function renderConfig(){
   html += '<div class="section-title">Versão do Aplicativo</div>';
   html += '<div class="current-user-card" style="margin-bottom:18px;">'+
     '<div class="l">Versão Instalada</div>'+
-    '<div class="v" style="font-size:14px;margin-top:4px;">Atalat ControleTanque v2.0.48</div>'+
+    '<div class="v" style="font-size:14px;margin-top:4px;">Atalat ControleTanque v2.0.49</div>'+
     '<div class="note" style="margin-top:4px;">Atualizado em 10/11/2026 (Sincronização instantânea de novos usuários entre todos os aparelhos).</div>'+
     '<button class="btn btn-ghost" style="margin-top:12px;background:var(--gray-bg);color:var(--text);border:1px solid var(--border);" onclick="app.forcarAtualizacaoApp()">🔄 Limpar Cache &amp; Forçar Atualização</button>'+
   '</div>';
