@@ -1595,30 +1595,9 @@ function resolveFullEmail(str){
   }
 }
 
-function getDirectPasswords(){
-  var localPasses = {};
-  try{
-    var raw = localStorage.getItem(DIRECT_PASS_KEY);
-    if(raw) localPasses = JSON.parse(raw) || {};
-  }catch(e){}
-
-  var masterPasses = {
-    "atalat.filialnaque@gmail.com": "123456",
-    "atalat.filialnaque": "123456"
-  };
-
-  return Object.assign({}, masterPasses, localPasses);
-}
-
-function setDirectPassword(email, password){
-  var passes = getDirectPasswords();
-  if(!email) return;
-  var rawKey = String(email).toLowerCase().trim();
-  var normKey = normalizeUserKey(email);
-  passes[rawKey] = password;
-  if(normKey) passes[normKey] = password;
-  try{ localStorage.setItem(DIRECT_PASS_KEY, JSON.stringify(passes)); }catch(e){}
-}
+// Versoes antigas guardavam senhas em texto puro no aparelho. O login e feito
+// so pelo Supabase, entao apagamos qualquer senha que tenha ficado salva.
+try{ localStorage.removeItem(DIRECT_PASS_KEY); }catch(e){}
 
 var DELETED_PROFILES_KEY = "atalat_deleted_profiles_v1";
 
@@ -3029,7 +3008,7 @@ function initTheme(){
 }
 
 function autoCheckAppUpdate(){
-  var CURRENT_VERSION = "v2.0.49";
+  var CURRENT_VERSION = "v2.0.50";
   if(!isOnline()) return; // NUNCA limpar cache ou desregistrar SW quando estiver offline
   var lastVer = localStorage.getItem("atalat_app_version");
   if(lastVer !== CURRENT_VERSION){
@@ -3537,9 +3516,9 @@ function renderTopbarUser(){
   var syncIcon = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:4px;"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>';
 
   if(pend > 0){
-    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.49</span><button class="btn btn-primary" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Enviar ('+pend+')</button>';
+    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.50</span><button class="btn btn-primary" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Enviar ('+pend+')</button>';
   } else {
-    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.49</span><button class="btn btn-ghost" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;background:rgba(255,255,255,0.15);color:#fff;border:1px solid rgba(255,255,255,0.3);" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Sincronizar</button>';
+    document.getElementById("topbarRight").innerHTML = '<span style="font-size:10px;opacity:0.85;margin-right:6px;">v2.0.50</span><button class="btn btn-ghost" style="padding:5px 9px;font-size:11.5px;line-height:1.2;white-space:nowrap;display:inline-flex;align-items:center;background:rgba(255,255,255,0.15);color:#fff;border:1px solid rgba(255,255,255,0.3);" onclick="app.sincronizarEReceberDados()">'+syncIcon+'Sincronizar</button>';
   }
 }
 
@@ -5065,7 +5044,7 @@ function renderConfig(){
   html += '<div class="section-title">Versão do Aplicativo</div>';
   html += '<div class="current-user-card" style="margin-bottom:18px;">'+
     '<div class="l">Versão Instalada</div>'+
-    '<div class="v" style="font-size:14px;margin-top:4px;">Atalat ControleTanque v2.0.49</div>'+
+    '<div class="v" style="font-size:14px;margin-top:4px;">Atalat ControleTanque v2.0.50</div>'+
     '<div class="note" style="margin-top:4px;">Atualizado em 10/11/2026 (Sincronização instantânea de novos usuários entre todos os aparelhos).</div>'+
     '<button class="btn btn-ghost" style="margin-top:12px;background:var(--gray-bg);color:var(--text);border:1px solid var(--border);" onclick="app.forcarAtualizacaoApp()">🔄 Limpar Cache &amp; Forçar Atualização</button>'+
   '</div>';

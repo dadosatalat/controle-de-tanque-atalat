@@ -1,4 +1,4 @@
-const CACHE_NAME = 'atalat-tanques-v2.0.49';
+const CACHE_NAME = 'atalat-tanques-v2.0.50';
 const ASSETS = [
   './',
   './index.html',
